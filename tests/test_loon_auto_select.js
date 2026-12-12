@@ -240,6 +240,9 @@ function launchInstance({
   if (store !== undefined) {
     sandbox.$persistentStore = {
       read(k) {
+        if (storeBehavior && typeof storeBehavior.shouldReadThrow === "function" && storeBehavior.shouldReadThrow(k)) {
+          throw new Error("conditional read boom");
+        }
         if (storeBehavior && storeBehavior.readThrows) throw new Error("read boom");
         return k in store ? store[k] : null;
       },
@@ -542,6 +545,23 @@ async function runSingle(opts) {
     assert.strictEqual(rPolicyDrifted.calls.length, 2);
     assert.strictEqual(selected.Proxy, "node-1");
 
+    // 10d3. Low-6：缺少 selected 字段的旧格式冷却记录不得误命中冷却
+    const prevRec = JSON.parse(store["loon_auto_select:v2:last:Proxy"]);
+    delete prevRec.selected;
+    store["loon_auto_select:v2:last:Proxy"] = JSON.stringify(prevRec);
+    await clock.advanceBy(1000);
+    const rLegacyCooldown = await runSingle({
+      name: "10d3. 缺少 selected 的旧格式冷却记录不误命中",
+      clock,
+      argument: "groups=Proxy&cooldown=15000&minGain=50",
+      groups: { Proxy: ["node-1", "node-2"] },
+      selected,
+      probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 120 } }[node]),
+      store,
+      configJson: { ssid: "SecretHomeWiFi-5G" },
+    });
+    assert.strictEqual(rLegacyCooldown.calls.length, 2);
+
     // 10e. 仅相同接口名 en0 或仅相同私网网关 192.168.1.1（无 SSID/BSSID）绝不触发同网误冷却
     for (const [label, netObj] of [
       ["only-iface", { v4: { primaryInterface: "en0" } }],
@@ -663,7 +683,92 @@ async function runSingle(opts) {
     });
     await awaitAllDone(clockNet, [hOldNet, hNewWriteFail]);
     assert.strictEqual(selectedNet.Proxy, "node-X", "old task must drop result when live network changed");
-    record("11. 在途旧任务纯 token 拦截与新实例写失败时网络指纹复核防覆盖");
+
+    // 11c. High-2：已知 A -> 未知、以及 未知 -> 已知 B（新实例 write=false），旧任务均不得覆盖新选择与冷却
+    for (const [label, initialSsid, nextSsid] of [
+      ["known-to-unknown", "Net-A", ""],
+      ["unknown-to-known", "", "Net-B"],
+    ]) {
+      const c2 = createVirtualClock();
+      const s2 = {};
+      const sel2 = { Proxy: "node-X" };
+      let liveSsid = initialSsid;
+      const h1 = launchInstance({
+        name: `11c-old-${label}`,
+        clock: c2,
+        argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=9000&minGain=50",
+        groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
+        selected: sel2,
+        probePlan: (node) => ({
+          "node-X": { delayMs: 400 },
+          "node-Y": { delayMs: 50 },
+          "node-Z": { delayMs: 7000 },
+        }[node]),
+        store: s2,
+        getConfigJson: () => ({ ssid: liveSsid }),
+      });
+      await c2.advanceBy(4500);
+      liveSsid = nextSsid;
+      const h2 = launchInstance({
+        name: `11c-new-${label}`,
+        clock: c2,
+        argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=4500&minGain=50",
+        groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
+        selected: sel2,
+        probePlan: (node) => ({
+          "node-X": { delayMs: 20 },
+          "node-Y": { delayMs: 200 },
+          "node-Z": { delayMs: 300 },
+        }[node]),
+        store: s2,
+        storeBehavior: { writeReturnsFalse: true },
+        getConfigJson: () => ({ ssid: liveSsid }),
+      });
+      await awaitAllDone(c2, [h1, h2]);
+      assert.strictEqual(sel2.Proxy, "node-X", `${label}: stale task overwrote choice`);
+      if (label === "known-to-unknown") {
+        assert.strictEqual(s2["loon_auto_select:v2:last:Proxy"], undefined, "must not write Net-A cooldown after moving to unknown");
+      }
+    }
+
+    // 11d. High-1：旧实例在 finally 释放租期时发生一次 read 异常，绝不得覆盖新实例 pending 导致新实例被误取消
+    {
+      const c3 = createVirtualClock();
+      const s3 = {};
+      const sel3 = { Proxy: "node-1" };
+      let oldReadCount = 0;
+      const hOldFailRead = launchInstance({
+        name: "11d-old-release-read-throw",
+        clock: c3,
+        argument: "groups=Proxy&delay=4000&minGain=50",
+        groups: { Proxy: ["node-1", "node-2"] },
+        selected: sel3,
+        probePlan: (node) => ({ "node-1": { delayMs: 120 }, "node-2": { delayMs: 20 } }[node]),
+        store: s3,
+        storeBehavior: {
+          shouldReadThrow() {
+            oldReadCount += 1;
+            // 第一次 read 在等待结束后确认被取代，第二次（若存在）模拟 finally 释放租期时读取异常
+            return oldReadCount >= 2;
+          },
+        },
+      });
+      await c3.advanceBy(1000);
+      const hNewValid = launchInstance({
+        name: "11d-new-valid",
+        clock: c3,
+        argument: "groups=Proxy&delay=4000&minGain=50",
+        groups: { Proxy: ["node-1", "node-2"] },
+        selected: sel3,
+        probePlan: (node) => ({ "node-1": { delayMs: 120 }, "node-2": { delayMs: 20 } }[node]),
+        store: s3,
+      });
+      const [rOld3, rNew3] = await awaitAllDone(c3, [hOldFailRead, hNewValid]);
+      assert.strictEqual(rOld3.calls.length, 0);
+      assert.strictEqual(rNew3.calls.length, 2, "new instance must not be canceled by old release read error");
+      assert.strictEqual(sel3.Proxy, "node-2");
+    }
+    record("11. 在途旧任务纯 token 拦截、跨已知/未知网指纹复核与释放租期正向所有权保护");
   }
 
   // 12. H4 反例：$persistentStore.write 返回 false 或抛异常时，唯一有效任务不自杀取消
@@ -715,6 +820,22 @@ async function runSingle(opts) {
       configJson: { ssid: "Office-WiFi" },
     });
     assert.strictEqual(rCronOk.calls.length, 6);
+    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
+
+    // 13a2. 全员主+降级双轮失败（即使启用 cooldown=15000）绝不写长冷却
+    await clock.advanceBy(1000);
+    selected.Proxy = "n1";
+    const rAllFail = await runSingle({
+      name: "13a2. 全员主+降级失败不写冷却",
+      clock,
+      argument: "groups=Proxy&delay=4000&cooldown=15000&bytes=262144&fallbackBytes=32768&timeout=4500",
+      groups: { Proxy: sixNodes },
+      selected,
+      probePlan: () => ({ err: "timeout", delayMs: 100 }),
+      store,
+      configJson: { ssid: "Office-WiFi" },
+    });
+    assert.strictEqual(rAllFail.calls.length, 12);
     assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
 
     // 13b. 原节点失效且 setSelectPolicy 返回 false 时，禁止写健康冷却
@@ -825,10 +946,10 @@ async function runSingle(opts) {
       store,
     });
 
-    // 4.1s 时 GroupA 切网任务已结束等待进入 running 探测期，此时触发 cron
-    await clock.advanceBy(4100);
-    const hCron = launchInstance({
-      name: "15b-cron-yields-to-running-net",
+    // 15a. waiting 阶段（1s）触发 cron：必须对 GroupA 让路、正常测 GroupB
+    await clock.advanceBy(1000);
+    const hCronWaiting = launchInstance({
+      name: "15b-cron-yields-to-waiting-net",
       clock,
       argument: "groups=GroupA,GroupB&minGain=50",
       groups,
@@ -837,9 +958,22 @@ async function runSingle(opts) {
       store,
     });
 
-    const [rNet, rCron] = await awaitAllDone(clock, [hNet, hCron]);
-    assert.strictEqual(rCron.calls.filter((c) => c.node.startsWith("a")).length, 0);
-    assert.strictEqual(rCron.calls.filter((c) => c.node.startsWith("b")).length, 2);
+    // 15b. running 阶段（4.1s）再次触发 cron：同样必须对 GroupA 让路、不打断正在测速的切网任务
+    await clock.advanceBy(3100);
+    const hCronRunning = launchInstance({
+      name: "15c-cron-yields-to-running-net",
+      clock,
+      argument: "groups=GroupA,GroupB&minGain=50",
+      groups,
+      selected,
+      probePlan: (node) => ({ a1: { err: "timeout", delayMs: 10 }, a2: { err: "timeout", delayMs: 10 }, b1: { delayMs: 200 }, b2: { delayMs: 30 } }[node]),
+      store,
+    });
+
+    const [rNet, rCronW, rCronR] = await awaitAllDone(clock, [hNet, hCronWaiting, hCronRunning]);
+    assert.strictEqual(rCronW.calls.filter((c) => c.node.startsWith("a")).length, 0);
+    assert.strictEqual(rCronW.calls.filter((c) => c.node.startsWith("b")).length, 2);
+    assert.strictEqual(rCronR.calls.filter((c) => c.node.startsWith("a")).length, 0);
     assert.strictEqual(rNet.calls.filter((c) => c.node.startsWith("a")).length, 2);
     assert.strictEqual(selected.GroupA, "a2");
     assert.strictEqual(selected.GroupB, "b2");

@@ -283,6 +283,7 @@ function readPendingRecord(group) {
 function createRunCoordinator(groups, delayMs, actualDelayMs, deadline) {
   const token = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const registered = new Map();
+  const supersededLocal = new Set();
   const activeGroups = [];
   const now = Date.now();
   const mode = delayMs > 0 ? "debounce" : "immediate";
@@ -322,14 +323,28 @@ function createRunCoordinator(groups, delayMs, actualDelayMs, deadline) {
   }
 
   function isSuperseded(group) {
+    if (supersededLocal.has(group)) return true;
     // 只有本次确实登记成功，才允许根据后续标记取消当前任务，避免写入失败时被旧标记误杀
     if (!registered.get(group)) return false;
     const latest = readPendingRecord(group);
-    return Boolean(latest && latest.token && latest.token !== token);
+    if (latest && latest.token && latest.token !== token) {
+      supersededLocal.add(group);
+      return true;
+    }
+    return false;
   }
 
   function markState(group, state) {
-    if (!registered.get(group) || isSuperseded(group)) return;
+    // 正向所有权确认：只有明确未过期且成功读取到自身 token 时才允许更新或释放租期，
+    // 防止读取异常时误覆盖更新实例的记录。
+    if (!registered.get(group) || supersededLocal.has(group)) return;
+    const latest = readPendingRecord(group);
+    if (!latest || latest.token !== token) {
+      if (latest && latest.token && latest.token !== token) {
+        supersededLocal.add(group);
+      }
+      return;
+    }
     const rec = {
       token,
       mode,
@@ -357,8 +372,14 @@ function shouldSkipGroupByCooldown(cooldownMs, group, netSig, currentSelected) {
   try {
     const prev = JSON.parse(raw);
     if (!prev || prev.ok !== true || typeof prev.ts !== "number" || !prev.net) return false;
-    // 同时核对当前选中策略是否仍与上次健康测速结果一致，避免在未知网络/手动切换后复用过时冷却
-    if (prev.selected && currentSelected && prev.selected !== currentSelected) {
+    // 严格要求冷却记录与当前配置均具备有效策略名且一致，避免旧格式记录或空选择误命中冷却
+    if (
+      typeof prev.selected !== "string" ||
+      !prev.selected ||
+      typeof currentSelected !== "string" ||
+      !currentSelected ||
+      prev.selected !== currentSelected
+    ) {
       return false;
     }
     const elapsed = Date.now() - prev.ts;
@@ -387,9 +408,9 @@ function clearGroupCooldown(group) {
 }
 
 function hasNetworkChanged(startNetSig) {
-  if (!startNetSig) return false;
   const liveNetSig = getNetworkSignature();
-  return Boolean(liveNetSig && liveNetSig !== startNetSig);
+  if (!startNetSig && !liveNetSig) return false;
+  return liveNetSig !== startNetSig;
 }
 
 function getSubPolicies(groupName, maxWaitMs) {
@@ -904,8 +925,8 @@ async function runGroup(group, cfg, cache, coordinator, deadline, initialCurrent
         if (cfg.cooldown > 0 && res.measured && !res.superseded && !coordinator.isSuperseded(group)) {
           if (startNetSig && !hasNetworkChanged(startNetSig) && res.finalHealthy) {
             recordGroupCooldown(group, startNetSig, res.finalSelected);
-          } else if (!startNetSig) {
-            // 未知网络完成实际评估后清除旧网络冷却，避免短时切回原网复用过时冷却
+          } else if (!startNetSig && !hasNetworkChanged(startNetSig)) {
+            // 未知网络完成实际评估（且未在途中切入新网络）后清除旧网络冷却，避免短时切回原网复用过时冷却
             clearGroupCooldown(group);
           }
         }
