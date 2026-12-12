@@ -9,12 +9,13 @@ const scriptCode = fs.readFileSync(
   "utf8"
 );
 
-function runScenario({ name, argument, groups, selected, probePlan }) {
+function runScenario({ name, argument, groups, selected, probePlan, store, network }) {
   return new Promise((resolve, reject) => {
     const logs = [];
     const notifications = [];
     const calls = [];
     const currentSelected = { ...selected };
+    const t0 = Date.now();
 
     const sandbox = {
       console: { log: (...a) => logs.push(a.join(" ")) },
@@ -75,9 +76,22 @@ function runScenario({ name, argument, groups, selected, probePlan }) {
         },
       },
       $done() {
-        resolve({ name, selected: currentSelected, logs, notifications, calls });
+        resolve({ name, selected: currentSelected, logs, notifications, calls, elapsedMs: Date.now() - t0 });
       },
     };
+
+    if (store) {
+      sandbox.$persistentStore = {
+        read: (k) => (k in store ? store[k] : null),
+        write: (v, k) => {
+          store[k] = String(v);
+          return true;
+        },
+      };
+    }
+    if (network) {
+      sandbox.$network = network;
+    }
 
     try {
       vm.runInNewContext(scriptCode, sandbox, { filename: "loon_auto_select.js" });
@@ -173,7 +187,103 @@ function runScenario({ name, argument, groups, selected, probePlan }) {
   });
   assert.strictEqual(r6.calls.length, 0);
 
-  for (const r of [r1, r2, r3, r4, r5, r6]) {
+  // 7. 切网延迟等待生效
+  const store7 = {};
+  const r7 = await runScenario({
+    name: "7. delay 延迟等待生效",
+    argument: "groups=Proxy&delay=80&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: { Proxy: "node-1" },
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+    store: store7,
+  });
+  assert.ok(r7.elapsedMs >= 70, `expected elapsed >= 70ms, got ${r7.elapsedMs}`);
+  assert.strictEqual(r7.selected.Proxy, "node-2");
+  assert.strictEqual(r7.calls.length, 2);
+
+  // 8. 切网连发尾沿防抖：3 次连续触发仅最后 1 次实际测速
+  const store8 = {};
+  const sharedSelected8 = { Proxy: "node-1" };
+  const p8a = runScenario({
+    name: "8a. 尾沿防抖-第1次",
+    argument: "groups=Proxy&delay=100&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: sharedSelected8,
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+    store: store8,
+  });
+  await new Promise((res) => setTimeout(res, 25));
+  const p8b = runScenario({
+    name: "8b. 尾沿防抖-第2次",
+    argument: "groups=Proxy&delay=100&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: sharedSelected8,
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+    store: store8,
+  });
+  await new Promise((res) => setTimeout(res, 25));
+  const p8c = runScenario({
+    name: "8c. 尾沿防抖-第3次(应生效)",
+    argument: "groups=Proxy&delay=100&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: sharedSelected8,
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+    store: store8,
+  });
+  const [r8a, r8b, r8c] = await Promise.all([p8a, p8b, p8c]);
+  assert.strictEqual(r8a.calls.length, 0);
+  assert.strictEqual(r8b.calls.length, 0);
+  assert.strictEqual(r8c.calls.length, 2);
+  assert.strictEqual(r8c.selected.Proxy, "node-2");
+
+  // 9. cooldown 同网络跳过、切换网络立即重测
+  const store9 = {};
+  const netWifi = { wifi: { ssid: "Home-5G", bssid: "aa:bb:cc" }, v4: { primaryInterface: "en0" } };
+  const net5G = { "cellular-data": { radio: "NR" }, v4: { primaryInterface: "pdp_ip0" } };
+  const r9a = await runScenario({
+    name: "9a. 首次测速记录冷却",
+    argument: "groups=Proxy&cooldown=10000&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: { Proxy: "node-1" },
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+    store: store9,
+    network: netWifi,
+  });
+  assert.strictEqual(r9a.calls.length, 2);
+  const r9b = await runScenario({
+    name: "9b. 同网络冷却期内跳过",
+    argument: "groups=Proxy&cooldown=10000&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: { Proxy: "node-2" },
+    probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 90 } }[node]),
+    store: store9,
+    network: netWifi,
+  });
+  assert.strictEqual(r9b.calls.length, 0);
+  const r9c = await runScenario({
+    name: "9c. 切换网络后不受冷却阻断",
+    argument: "groups=Proxy&cooldown=10000&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: { Proxy: "node-2" },
+    probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 90 } }[node]),
+    store: store9,
+    network: net5G,
+  });
+  assert.strictEqual(r9c.calls.length, 2);
+  assert.strictEqual(r9c.selected.Proxy, "node-1");
+
+  // 10. 无 $persistentStore 优雅降级
+  const r10 = await runScenario({
+    name: "10. 无 persistentStore 优雅降级",
+    argument: "groups=Proxy&delay=40&cooldown=5000&minGain=50",
+    groups: { Proxy: ["node-1", "node-2"] },
+    selected: { Proxy: "node-1" },
+    probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+  });
+  assert.strictEqual(r10.calls.length, 2);
+  assert.strictEqual(r10.selected.Proxy, "node-2");
+
+  for (const r of [r1, r2, r3, r4, r5, r6, r7, r8a, r8b, r8c, r9a, r9b, r9c, r10]) {
     console.log("PASS:", r.name);
   }
 })();

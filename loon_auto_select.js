@@ -8,6 +8,8 @@
 //   3. 内置滞回防抖：当前节点健康时，仅当最优节点快于当前节点达到阈值才切换，
 //      防止出口 IP 频繁横跳；若手动选择了 DIRECT/REJECT 则跳过不覆盖。
 //   4. 支持通过 argument 同时托管多个 select 策略组，且共享同一轮节点测速结果。
+//   5. 支持切网延迟防抖 (delay) 与同网冷却节流 (cooldown)：基于 $persistentStore 实现
+//      跨实例尾沿防抖，避免 network-changed 短时间连发或网络尚未就绪时误测误切。
 //
 // argument 可选参数（query string 格式，均可省略使用默认值）：
 //   groups        : 逗号分隔的目标 select 策略组名，默认 "Proxy"（如 "Proxy,CDN"）
@@ -16,6 +18,8 @@
 //   timeout       : 单节点测速超时(ms)，默认 4500
 //   ratio         : 防抖比例，新节点耗时 < 当前节点 * ratio 才切，默认 0.7
 //   minGain       : 防抖最小绝对收益(ms)，默认 300
+//   delay         : 启动前等待并做尾沿防抖的毫秒数，默认 0（network-changed 建议 4000）
+//   cooldown      : 同网络指纹下的最小重测间隔(ms)，默认 0（network-changed 建议 15000）
 //   exclude       : 逗号分隔的排除名称关键字（默认排除 DIRECT/REJECT 及常见信息节点）
 //   notify        : 是否在发生切换时弹出通知 ("true"/"false")，默认 "false"
 //   debug         : 调试模式 ("true"/"false")，为 true 时无论是否切换都会弹窗汇报测速结果
@@ -23,6 +27,7 @@
 
 const BUILTIN_SKIP = new Set(["DIRECT", "REJECT", "REJECT-DROP", "NO-OP"]);
 const DEFAULT_EXCLUDE_RE = /(更新|剩余|流量|到期|过期|套餐|官网|重置|邀请|群|频道|\.com)/i;
+const STORE_PREFIX = "loon_auto_select:v1:";
 
 function parseArgument(raw) {
   const cfg = {
@@ -32,6 +37,8 @@ function parseArgument(raw) {
     timeout: 4500,
     ratio: 0.7,
     minGain: 300,
+    delay: 0,
+    cooldown: 0,
     exclude: [],
     notify: false,
     debug: false,
@@ -63,6 +70,12 @@ function parseArgument(raw) {
     } else if (k === "minGain") {
       const n = parseInt(v, 10);
       if (n >= 0) cfg.minGain = n;
+    } else if (k === "delay" || k === "debounce") {
+      const n = parseInt(v, 10);
+      if (n >= 0 && n <= 30000) cfg.delay = n;
+    } else if (k === "cooldown") {
+      const n = parseInt(v, 10);
+      if (n >= 0 && n <= 3600000) cfg.cooldown = n;
     } else if (k === "exclude") {
       cfg.exclude = v.split(",").map((s) => s.trim()).filter(Boolean);
     } else if (k === "notify") {
@@ -74,6 +87,97 @@ function parseArgument(raw) {
     }
   }
   return cfg;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function hasPersistentStore() {
+  return (
+    typeof $persistentStore !== "undefined" &&
+    $persistentStore &&
+    typeof $persistentStore.read === "function" &&
+    typeof $persistentStore.write === "function"
+  );
+}
+
+function getNetworkSignature() {
+  if (typeof $network === "undefined" || !$network || typeof $network !== "object") {
+    return "";
+  }
+  try {
+    const wifi = $network.wifi || {};
+    const v4 = $network.v4 || {};
+    const cell = $network["cellular-data"] || {};
+    return [
+      wifi.ssid || "",
+      wifi.bssid || "",
+      v4.primaryInterface || "",
+      v4.primaryRouter || "",
+      cell.radio || "",
+    ].join("|");
+  } catch (_) {
+    return "";
+  }
+}
+
+async function waitWithDebounce(delayMs, groupKey) {
+  if (delayMs <= 0) return true;
+  const storeAvailable = hasPersistentStore();
+  const pendingKey = `${STORE_PREFIX}pending:${groupKey}`;
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  if (storeAvailable) {
+    try {
+      $persistentStore.write(token, pendingKey);
+    } catch (e) {
+      console.log(`[auto-select] 写入防抖标记失败: ${e}`);
+    }
+  }
+  await sleep(delayMs);
+  if (storeAvailable) {
+    try {
+      const latest = $persistentStore.read(pendingKey);
+      if (latest && latest !== token) {
+        console.log(`[auto-select] 防抖等待 ${delayMs}ms 期间收到更新触发，取消当前旧任务`);
+        return false;
+      }
+    } catch (e) {
+      console.log(`[auto-select] 读取防抖标记失败: ${e}`);
+    }
+  }
+  return true;
+}
+
+function shouldSkipByCooldown(cooldownMs, groupKey, netSig) {
+  if (cooldownMs <= 0 || !hasPersistentStore()) return false;
+  const lastKey = `${STORE_PREFIX}last:${groupKey}`;
+  try {
+    const raw = $persistentStore.read(lastKey);
+    if (!raw) return false;
+    const prev = JSON.parse(raw);
+    if (!prev || typeof prev.ts !== "number") return false;
+    const elapsed = Date.now() - prev.ts;
+    if (elapsed >= 0 && elapsed < cooldownMs && (prev.net || "") === netSig) {
+      console.log(
+        `[auto-select] 距上次同网络测速仅 ${elapsed}ms (< ${cooldownMs}ms)，跳过冗余测速`
+      );
+      return true;
+    }
+  } catch (e) {
+    console.log(`[auto-select] 解析冷却状态失败: ${e}`);
+  }
+  return false;
+}
+
+function recordLastRun(groupKey, netSig) {
+  if (!hasPersistentStore()) return;
+  const lastKey = `${STORE_PREFIX}last:${groupKey}`;
+  try {
+    $persistentStore.write(JSON.stringify({ ts: Date.now(), net: netSig }), lastKey);
+  } catch (e) {
+    console.log(`[auto-select] 写入冷却状态失败: ${e}`);
+  }
 }
 
 function getSubPolicies(groupName) {
@@ -256,6 +360,20 @@ async function runGroup(group, cfg, cache) {
 
 (async () => {
   const cfg = parseArgument(typeof $argument === "string" ? $argument : "");
+  const groupKey = cfg.groups.slice().sort().join(",");
+
+  const shouldContinue = await waitWithDebounce(cfg.delay, groupKey);
+  if (!shouldContinue) {
+    $done();
+    return;
+  }
+
+  const netSig = getNetworkSignature();
+  if (shouldSkipByCooldown(cfg.cooldown, groupKey, netSig)) {
+    $done();
+    return;
+  }
+
   const cache = new Map();
   const switched = [];
   const allSummaries = [];
@@ -266,6 +384,10 @@ async function runGroup(group, cfg, cache) {
       allSummaries.push(res.summary);
       if (res.switched) switched.push(res.summary);
     }
+  }
+
+  if (cache.size > 0) {
+    recordLastRun(groupKey, netSig);
   }
 
   if (typeof $notification !== "undefined") {
