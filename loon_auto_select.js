@@ -3,14 +3,15 @@
 // 原理：
 //   1. 对目标 select 策略组中的候选节点逐一发起真实载荷下载（默认 256 KB），
 //      以“完整下载耗时”同时度量 握手延迟 + 丢包重传 + 实际单流吞吐；
-//      超时、重定向/HTML 劫持页或实际载荷不足目标 90% 的残包一律淘汰。
+//      超时（严格校验 ms <= timeout）、重定向/HTML 劫持页或实际载荷不足目标 90% 的残包一律淘汰。
 //   2. 若极端晚高峰全员无法在超时内完成主载荷，自动降级为 32 KB 探测，
 //      确保至少切离彻底断流/卡死的节点。
-//   3. 内置滞回防抖：当前节点健康时，仅当最优节点快于当前节点达到阈值才切换；
+//   3. 内置滞回防抖与全局起始快照保护：首条请求前记录全部目标组初始选择，
 //      测速前后均校验当前选中策略，若为 DIRECT/REJECT 或测速期间被用户手动改动则不覆盖。
 //   4. 支持通过 argument 同时托管多个 select 策略组，按组独立协调并共享本轮测速缓存。
 //   5. 支持切网延迟防抖 (delay)、同网冷却节流 (cooldown) 与整轮截止时间预算 (maxTime)：
-//      基于 $persistentStore 尽力实现跨实例尾沿防抖与在途过期取消，不依赖 Loon 未保证的 clearTimeout。
+//      基于 $persistentStore 尽力实现跨实例尾沿防抖、活跃租期让路与在途过期取消，
+//      不依赖 Loon 未保证的 clearTimeout；仅在存在可辨识网络身份（SSID/BSSID）时启用同网冷却。
 //
 // argument 可选参数（query string 格式，均可省略使用默认值）：
 //   groups        : 逗号分隔的目标 select 策略组名，默认 "Proxy"（如 "Proxy,CDN"）
@@ -33,7 +34,7 @@ const STORE_PREFIX = "loon_auto_select:v2:";
 const MIN_PAYLOAD_RATIO = 0.9;
 const JS_GUARD_EXTRA_MS = 1500;
 const BUDGET_RESERVE_MS = 2000;
-const MAX_ACTIVE_DEBOUNCE_WINDOW_MS = 60000;
+const MAX_ACTIVE_LEASE_MS = 300000;
 
 function safeDecode(str) {
   try {
@@ -174,6 +175,16 @@ function storeWrite(value, key) {
   }
 }
 
+function storeDelete(key) {
+  if (!hasPersistentStore()) return false;
+  try {
+    return $persistentStore.write(undefined, key) === true;
+  } catch (e) {
+    console.log(`[auto-select] 删除持久化键异常 (${key}): ${e}`);
+    return false;
+  }
+}
+
 function normalizeNetField(val) {
   if (typeof val !== "string") return "";
   const s = val.trim();
@@ -183,7 +194,7 @@ function normalizeNetField(val) {
   return s;
 }
 
-// 轻量双 32-bit FNV-1a 摘要，避免明文 SSID/BSSID/网关 IP 落盘
+// 轻量双 32-bit FNV-1a 摘要：避免明文落盘（非密码学哈希，不防低熵字典猜测）
 function hashSignature(input) {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -241,13 +252,13 @@ function getNetworkSignature() {
     } catch (_) {}
   }
 
-  // 不单独依赖 cellular-data.radio 判定网络身份，至少需有一项具体网络标识
-  const hasReliableId = Boolean(ssid || bssid || iface4 || router4 || iface6 || router6);
-  if (!hasReliableId) {
+  // 仅当存在可区分具体网络的 SSID 或 BSSID 时才构成强网络身份；
+  // 单独的接口名（如 en0）、私网网关（如 192.168.1.1）或蜂窝制式在不同网络间高度重合，返回 null。
+  if (!ssid && !bssid) {
     return null;
   }
 
-  const rawSig = [ssid, bssid, iface4, router4, iface6, router6, iface4 || iface6 ? radio : ""].join("|");
+  const rawSig = [ssid, bssid, iface4, router4, iface6, router6, radio].join("|");
   return hashSignature(rawSig);
 }
 
@@ -269,25 +280,30 @@ function readPendingRecord(group) {
   return null;
 }
 
-function createRunCoordinator(groups, delayMs) {
+function createRunCoordinator(groups, delayMs, actualDelayMs, deadline) {
   const token = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const registered = new Map();
   const activeGroups = [];
   const now = Date.now();
   const mode = delayMs > 0 ? "debounce" : "immediate";
+  const initialState = actualDelayMs > 0 ? "waiting" : "running";
+  const leaseUntil = deadline > 0 ? deadline : now + Math.max(90000, actualDelayMs + 60000);
 
   for (const group of groups) {
-    // 零延迟任务（如 cron）若发现同组存在正在等待就绪的切网防抖任务，主动让路避免干扰
+    // 零延迟任务（如 cron）若发现同组存在处于 waiting 或 running 租期内的切网任务，主动让路避免打断
     if (delayMs === 0 && hasPersistentStore()) {
       const prev = readPendingRecord(group);
-      if (
+      const prevActive =
         prev &&
         prev.mode === "debounce" &&
-        typeof prev.waitUntil === "number" &&
-        prev.waitUntil > now &&
-        prev.waitUntil - now <= MAX_ACTIVE_DEBOUNCE_WINDOW_MS
-      ) {
-        console.log(`[auto-select] [${group}] 检测到切网防抖任务正在等待中，本轮定时任务跳过让路`);
+        (prev.state === "waiting" || prev.state === "running") &&
+        typeof prev.leaseUntil === "number" &&
+        prev.leaseUntil > now &&
+        prev.leaseUntil - now <= MAX_ACTIVE_LEASE_MS;
+      if (prevActive) {
+        console.log(
+          `[auto-select] [${group}] 检测到切网任务正处于 ${prev.state} 阶段，本轮定时任务跳过让路`
+        );
         continue;
       }
     }
@@ -295,7 +311,9 @@ function createRunCoordinator(groups, delayMs) {
     const rec = {
       token,
       mode,
-      waitUntil: delayMs > 0 ? now + delayMs : 0,
+      state: initialState,
+      waitUntil: actualDelayMs > 0 ? now + actualDelayMs : 0,
+      leaseUntil,
       ts: now,
     };
     const ok = storeWrite(JSON.stringify(rec), pendingKeyOf(group));
@@ -310,16 +328,39 @@ function createRunCoordinator(groups, delayMs) {
     return Boolean(latest && latest.token && latest.token !== token);
   }
 
-  return { token, activeGroups, registered, isSuperseded };
+  function markState(group, state) {
+    if (!registered.get(group) || isSuperseded(group)) return;
+    const rec = {
+      token,
+      mode,
+      state,
+      waitUntil: 0,
+      leaseUntil: state === "finished" ? 0 : leaseUntil,
+      ts: Date.now(),
+    };
+    storeWrite(JSON.stringify(rec), pendingKeyOf(group));
+  }
+
+  function releaseAll() {
+    for (const group of activeGroups) {
+      markState(group, "finished");
+    }
+  }
+
+  return { token, activeGroups, registered, isSuperseded, markState, releaseAll };
 }
 
-function shouldSkipGroupByCooldown(cooldownMs, group, netSig) {
+function shouldSkipGroupByCooldown(cooldownMs, group, netSig, currentSelected) {
   if (cooldownMs <= 0 || !netSig || !hasPersistentStore()) return false;
   const raw = storeRead(cooldownKeyOf(group));
   if (!raw) return false;
   try {
     const prev = JSON.parse(raw);
     if (!prev || prev.ok !== true || typeof prev.ts !== "number" || !prev.net) return false;
+    // 同时核对当前选中策略是否仍与上次健康测速结果一致，避免在未知网络/手动切换后复用过时冷却
+    if (prev.selected && currentSelected && prev.selected !== currentSelected) {
+      return false;
+    }
     const elapsed = Date.now() - prev.ts;
     if (elapsed >= 0 && elapsed < cooldownMs && prev.net === netSig) {
       console.log(
@@ -333,9 +374,22 @@ function shouldSkipGroupByCooldown(cooldownMs, group, netSig) {
   return false;
 }
 
-function recordGroupCooldown(group, netSig) {
+function recordGroupCooldown(group, netSig, finalSelected) {
   if (!netSig || !hasPersistentStore()) return false;
-  return storeWrite(JSON.stringify({ ts: Date.now(), net: netSig, ok: true }), cooldownKeyOf(group));
+  return storeWrite(
+    JSON.stringify({ ts: Date.now(), net: netSig, ok: true, selected: finalSelected || "" }),
+    cooldownKeyOf(group)
+  );
+}
+
+function clearGroupCooldown(group) {
+  return storeDelete(cooldownKeyOf(group));
+}
+
+function hasNetworkChanged(startNetSig) {
+  if (!startNetSig) return false;
+  const liveNetSig = getNetworkSignature();
+  return Boolean(liveNetSig && liveNetSig !== startNetSig);
 }
 
 function getSubPolicies(groupName, maxWaitMs) {
@@ -452,7 +506,14 @@ function probeNode(node, urlTemplate, bytes, timeout) {
             const size = getDataByteLength(data);
             const contentType = getHeaderValue(resp, "content-type").toLowerCase();
             const isHtmlPage = contentType.startsWith("text/html");
-            const ok = !err && status >= 200 && status < 300 && !isHtmlPage && size >= minAcceptedBytes;
+            const withinTimeout = ms <= timeout;
+            const ok =
+              !err &&
+              withinTimeout &&
+              status >= 200 &&
+              status < 300 &&
+              !isHtmlPage &&
+              size >= minAcceptedBytes;
             const kbps = ok ? Math.round((size / 1024) / (ms / 1000)) : 0;
             finish({
               node,
@@ -464,9 +525,11 @@ function probeNode(node, urlTemplate, bytes, timeout) {
                 ? String(err)
                 : ok
                   ? ""
-                  : isHtmlPage
-                    ? `unexpected-html(${contentType})`
-                    : `status=${status},size=${size}`,
+                  : !withinTimeout
+                    ? `exceeded-timeout(${ms}ms>${timeout}ms)`
+                    : isHtmlPage
+                      ? `unexpected-html(${contentType})`
+                      : `status=${status},size=${size}`,
             });
           } catch (cbErr) {
             finish({ node, ok: false, ms: Infinity, size: 0, kbps: 0, err: String(cbErr) });
@@ -484,18 +547,72 @@ function getRemainingBudgetMs(deadline) {
   return deadline - Date.now();
 }
 
-async function runGroup(group, cfg, cache, coordinator, deadline) {
-  if (coordinator.isSuperseded(group)) {
-    const msg = `[${group}] 已被更新的触发任务取代，停止执行`;
+async function runGroup(group, cfg, cache, coordinator, deadline, initialCurrent, startNetSig) {
+  if (coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
+    const msg = `[${group}] 已被更新的触发任务或新网络取代，停止执行`;
     console.log(`[auto-select] ${msg}`);
-    return { measured: false, healthy: false, switched: false, superseded: true, summary: msg };
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
+      switched: false,
+      superseded: true,
+      summary: msg,
+    };
+  }
+
+  if (initialCurrent && BUILTIN_SKIP.has(initialCurrent.toUpperCase())) {
+    const msg = `[${group}] 当前为手动内置策略 (${initialCurrent})，跳过`;
+    console.log(`[auto-select] ${msg}`);
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
+      switched: false,
+      superseded: false,
+      summary: msg,
+    };
+  }
+
+  // 多组共享缓存场景下，在进入该组测速前先校验自任务启动后是否已被用户手动改选
+  const currentBeforeRun = $config.getSelectedPolicy(group);
+  if (currentBeforeRun && BUILTIN_SKIP.has(currentBeforeRun.toUpperCase())) {
+    const msg = `[${group}] 任务期间已手动切至内置策略 (${currentBeforeRun})，跳过`;
+    console.log(`[auto-select] ${msg}`);
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: currentBeforeRun,
+      switched: false,
+      superseded: false,
+      summary: msg,
+    };
+  }
+  if (currentBeforeRun !== initialCurrent) {
+    const msg = `[${group}] 任务期间当前选择已变更为 ${currentBeforeRun || "无"}（起始 ${initialCurrent || "无"}），跳过覆盖`;
+    console.log(`[auto-select] ${msg}`);
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: currentBeforeRun,
+      switched: false,
+      superseded: false,
+      summary: msg,
+    };
   }
 
   const remainingBeforeSub = getRemainingBudgetMs(deadline);
   if (remainingBeforeSub < BUDGET_RESERVE_MS) {
     const msg = `[${group}] 剩余执行预算不足 (${remainingBeforeSub}ms)，停止测速`;
     console.log(`[auto-select] ${msg}`);
-    return { measured: false, healthy: false, switched: false, superseded: false, summary: msg };
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
+      switched: false,
+      superseded: false,
+      summary: msg,
+    };
   }
 
   const rawSubs = await getSubPolicies(group, remainingBeforeSub - 500);
@@ -503,14 +620,14 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
   if (candidates.length === 0) {
     const msg = `[${group}] 未获取到有效候选节点（确认策略组名为 select 且非空）`;
     console.log(`[auto-select] ${msg}`);
-    return { measured: false, healthy: false, switched: false, superseded: false, summary: msg };
-  }
-
-  const initialCurrent = $config.getSelectedPolicy(group);
-  if (initialCurrent && BUILTIN_SKIP.has(initialCurrent.toUpperCase())) {
-    const msg = `[${group}] 当前为手动内置策略 (${initialCurrent})，跳过`;
-    console.log(`[auto-select] ${msg}`);
-    return { measured: false, healthy: false, switched: false, superseded: false, summary: msg };
+    return {
+      measured: false,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
+      switched: false,
+      superseded: false,
+      summary: msg,
+    };
   }
 
   // 若当前节点在候选列表中，优先探测当前节点，确保预算提前耗尽时也已知晓当前节点是否健康
@@ -525,7 +642,7 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
   async function measureAll(bytes) {
     const results = [];
     for (const node of orderedCandidates) {
-      if (coordinator.isSuperseded(group)) {
+      if (coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
         return { results, abortedBySupersede: true };
       }
       const key = `${bytes}:${node}`;
@@ -551,10 +668,17 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
 
   let usedBytes = cfg.bytes;
   let round = await measureAll(cfg.bytes);
-  if (round.abortedBySupersede || coordinator.isSuperseded(group)) {
-    const msg = `[${group}] 测速期间收到更新触发，放弃本轮旧结果`;
+  if (round.abortedBySupersede || coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
+    const msg = `[${group}] 测速期间收到更新触发或网络已变化，放弃本轮旧结果`;
     console.log(`[auto-select] ${msg}`);
-    return { measured: measuredAny, healthy: false, switched: false, superseded: true, summary: msg };
+    return {
+      measured: measuredAny,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
+      switched: false,
+      superseded: true,
+      summary: msg,
+    };
   }
 
   let results = round.results;
@@ -562,10 +686,17 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
 
   // 极端晚高峰兜底：主载荷全员超时时降级测小载荷，避免死锁在完全断流的节点
   if (alive.length === 0 && !budgetExhausted && cfg.fallbackBytes < cfg.bytes) {
-    if (coordinator.isSuperseded(group)) {
-      const msg = `[${group}] 降级测速前检测到更新触发，放弃本轮旧结果`;
+    if (coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
+      const msg = `[${group}] 降级测速前检测到更新触发或网络已变化，放弃本轮旧结果`;
       console.log(`[auto-select] ${msg}`);
-      return { measured: measuredAny, healthy: false, switched: false, superseded: true, summary: msg };
+      return {
+        measured: measuredAny,
+        finalHealthy: false,
+        finalSelected: initialCurrent,
+        switched: false,
+        superseded: true,
+        summary: msg,
+      };
     }
     const remainingBeforeFallback = getRemainingBudgetMs(deadline);
     if (remainingBeforeFallback >= JS_GUARD_EXTRA_MS + 1500) {
@@ -574,10 +705,17 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
       );
       usedBytes = cfg.fallbackBytes;
       round = await measureAll(cfg.fallbackBytes);
-      if (round.abortedBySupersede || coordinator.isSuperseded(group)) {
-        const msg = `[${group}] 降级测速期间收到更新触发，放弃本轮旧结果`;
+      if (round.abortedBySupersede || coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
+        const msg = `[${group}] 降级测速期间收到更新触发或网络已变化，放弃本轮旧结果`;
         console.log(`[auto-select] ${msg}`);
-        return { measured: measuredAny, healthy: false, switched: false, superseded: true, summary: msg };
+        return {
+          measured: measuredAny,
+          finalHealthy: false,
+          finalSelected: initialCurrent,
+          switched: false,
+          superseded: true,
+          summary: msg,
+        };
       }
       results = round.results;
       alive = results.filter((r) => r.ok).sort((a, b) => a.ms - b.ms);
@@ -596,7 +734,8 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
     console.log(`[auto-select] ${msg}`);
     return {
       measured: measuredAny,
-      healthy: false,
+      finalHealthy: false,
+      finalSelected: initialCurrent,
       switched: false,
       superseded: false,
       summary: `${msg}\n${summary}`,
@@ -615,10 +754,17 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
     curRes.ms - best.ms >= cfg.minGain;
 
   if (currentDead || significantlyFaster) {
-    if (coordinator.isSuperseded(group)) {
-      const msg = `[${group}] 切换前检测到更新触发，放弃写入旧选择`;
+    if (coordinator.isSuperseded(group) || hasNetworkChanged(startNetSig)) {
+      const msg = `[${group}] 切换前检测到更新触发或网络已变化，放弃写入旧选择`;
       console.log(`[auto-select] ${msg}`);
-      return { measured: measuredAny, healthy: true, switched: false, superseded: true, summary: msg };
+      return {
+        measured: measuredAny,
+        finalHealthy: false,
+        finalSelected: initialCurrent,
+        switched: false,
+        superseded: true,
+        summary: msg,
+      };
     }
 
     // 切换前重读当前选择，避免覆盖测速期间用户手动切到 DIRECT/REJECT 或其他节点的操作
@@ -626,26 +772,55 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
     if (latestCurrent && BUILTIN_SKIP.has(latestCurrent.toUpperCase())) {
       const msg = `[${group}] 测速期间已手动切至内置策略 (${latestCurrent})，放弃覆盖`;
       console.log(`[auto-select] ${msg}`);
-      return { measured: measuredAny, healthy: true, switched: false, superseded: false, summary: msg };
+      return {
+        measured: measuredAny,
+        finalHealthy: false,
+        finalSelected: latestCurrent,
+        switched: false,
+        superseded: false,
+        summary: msg,
+      };
     }
     if (latestCurrent !== initialCurrent) {
       const msg = `[${group}] 测速期间当前选择已变更为 ${latestCurrent || "无"}（原 ${initialCurrent || "无"}），放弃覆盖`;
       console.log(`[auto-select] ${msg}`);
-      return { measured: measuredAny, healthy: true, switched: false, superseded: false, summary: msg };
+      return {
+        measured: measuredAny,
+        finalHealthy: false,
+        finalSelected: latestCurrent,
+        switched: false,
+        superseded: false,
+        summary: msg,
+      };
     }
 
-    const ok = $config.setSelectPolicy(group, best.node);
+    const ok = $config.setSelectPolicy(group, best.node) === true;
     const reason = currentDead ? "原节点超时/失效" : "吞吐显著更优";
     const msg = `${group}: ${initialCurrent || "无"} -> ${best.node} (${best.ms}ms, ~${best.kbps}KB/s, ${reason})`;
     console.log(`[auto-select] 切换${ok ? "成功" : "失败"} | ${msg}`);
-    return { measured: measuredAny, healthy: true, switched: ok, superseded: false, summary: msg };
+    // 切换被拒时不得认定最终状态健康并写入冷却
+    return {
+      measured: measuredAny,
+      finalHealthy: ok,
+      finalSelected: ok ? best.node : initialCurrent,
+      switched: ok,
+      superseded: false,
+      summary: msg,
+    };
   }
 
   const keepMsg = curRes
     ? `${group}: 保持 ${initialCurrent} (${curRes.ms}ms, ~${curRes.kbps}KB/s), 最优 ${best.node} (${best.ms}ms)`
     : `${group}: 预算耗尽未完成当前节点测速，保守保持 ${initialCurrent}, 已测最优 ${best.node} (${best.ms}ms)`;
   console.log(`[auto-select] ${keepMsg}`);
-  return { measured: measuredAny, healthy: true, switched: false, superseded: false, summary: keepMsg };
+  return {
+    measured: measuredAny,
+    finalHealthy: Boolean(curRes && curRes.ok),
+    finalSelected: initialCurrent,
+    switched: false,
+    superseded: false,
+    summary: keepMsg,
+  };
 }
 
 (async () => {
@@ -656,27 +831,27 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
     $done();
   }
 
+  let coordinator = null;
   try {
     const startTime = Date.now();
     const cfg = parseArgument(typeof $argument === "string" ? $argument : "");
     const deadline = cfg.maxTime > 0 ? startTime + cfg.maxTime : 0;
+    const remainingAtStart = getRemainingBudgetMs(deadline);
+    const actualDelay =
+      cfg.delay > 0 ? Math.min(cfg.delay, Math.max(0, remainingAtStart - BUDGET_RESERVE_MS)) : 0;
 
-    const coordinator = createRunCoordinator(cfg.groups, cfg.delay);
+    coordinator = createRunCoordinator(cfg.groups, cfg.delay, actualDelay, deadline);
     if (coordinator.activeGroups.length === 0) {
       return;
     }
 
-    if (cfg.delay > 0) {
-      const remaining = getRemainingBudgetMs(deadline);
-      const actualDelay = Math.min(cfg.delay, Math.max(0, remaining - BUDGET_RESERVE_MS));
-      if (actualDelay > 0) {
-        await sleep(actualDelay);
-      }
+    if (actualDelay > 0) {
+      await sleep(actualDelay);
     }
 
     const runnableGroups = coordinator.activeGroups.filter((group) => {
       if (coordinator.isSuperseded(group)) {
-        console.log(`[auto-select] [${group}] 防抖等待 ${cfg.delay}ms 期间收到更新触发，取消当前旧任务`);
+        console.log(`[auto-select] [${group}] 防抖等待 ${actualDelay}ms 期间收到更新触发，取消当前旧任务`);
         return false;
       }
       return true;
@@ -685,12 +860,28 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
       return;
     }
 
-    const netSig = cfg.cooldown > 0 ? getNetworkSignature() : null;
+    // 统一在第一条 HTTP 请求之前为所有目标组拍摄初始选择快照（修复多组共享缓存手动修改覆盖）
+    const initialSelections = new Map();
+    for (const group of runnableGroups) {
+      initialSelections.set(group, $config.getSelectedPolicy(group));
+    }
+
+    const startNetSig = getNetworkSignature();
     const targetGroups = runnableGroups.filter(
-      (group) => !shouldSkipGroupByCooldown(cfg.cooldown, group, netSig)
+      (group) =>
+        !shouldSkipGroupByCooldown(
+          cfg.cooldown,
+          group,
+          startNetSig,
+          initialSelections.get(group)
+        )
     );
     if (targetGroups.length === 0) {
       return;
+    }
+
+    for (const group of targetGroups) {
+      coordinator.markState(group, "running");
     }
 
     const cache = new Map();
@@ -698,20 +889,25 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
     const allSummaries = [];
 
     for (const group of targetGroups) {
-      const res = await runGroup(group, cfg, cache, coordinator, deadline);
+      const res = await runGroup(
+        group,
+        cfg,
+        cache,
+        coordinator,
+        deadline,
+        initialSelections.get(group),
+        startNetSig
+      );
       if (res) {
         allSummaries.push(res.summary);
         if (res.switched) switched.push(res.summary);
-        // 仅在启用冷却、具备可靠网络指纹、实际完成测速且至少 1 节点健康、且未被新任务取代时记录冷却
-        if (
-          cfg.cooldown > 0 &&
-          netSig &&
-          res.measured &&
-          res.healthy &&
-          !res.superseded &&
-          !coordinator.isSuperseded(group)
-        ) {
-          recordGroupCooldown(group, netSig);
+        if (cfg.cooldown > 0 && res.measured && !res.superseded && !coordinator.isSuperseded(group)) {
+          if (startNetSig && !hasNetworkChanged(startNetSig) && res.finalHealthy) {
+            recordGroupCooldown(group, startNetSig, res.finalSelected);
+          } else if (!startNetSig) {
+            // 未知网络完成实际评估后清除旧网络冷却，避免短时切回原网复用过时冷却
+            clearGroupCooldown(group);
+          }
         }
       }
     }
@@ -730,6 +926,11 @@ async function runGroup(group, cfg, cache, coordinator, deadline) {
   } catch (e) {
     console.log(`[auto-select] 运行异常: ${e}`);
   } finally {
+    if (coordinator) {
+      try {
+        coordinator.releaseAll();
+      } catch (_) {}
+    }
     finishDone();
   }
 })();

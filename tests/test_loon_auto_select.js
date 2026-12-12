@@ -37,7 +37,10 @@ function createVirtualClock(initialTime = 1_700_000_000_000) {
     while (true) {
       let earliest = null;
       for (const item of timers.values()) {
-        if (item.at <= targetTime && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
+        if (
+          item.at <= targetTime &&
+          (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))
+        ) {
           earliest = item;
         }
       }
@@ -106,8 +109,11 @@ function launchInstance({
   store,
   storeBehavior,
   configJson,
+  getConfigJson,
   network,
+  getNetwork,
   clearTimeoutMode = "normal", // "normal" | "missing" | "throw"
+  setSelectFails = false,
   onBeforeProbe,
   onSetSelect,
 }) {
@@ -145,7 +151,8 @@ function launchInstance({
     $argument: argument || "",
     $config: {
       getConfig() {
-        return configJson !== undefined ? JSON.stringify(configJson) : "{}";
+        const obj = getConfigJson ? getConfigJson() : configJson;
+        return obj !== undefined ? JSON.stringify(obj) : "{}";
       },
       getSubPolicies(g, cb) {
         if (g in groups) {
@@ -158,6 +165,7 @@ function launchInstance({
         return selected[g] || "";
       },
       setSelectPolicy(g, target) {
+        if (setSelectFails) return false;
         if (!groups[g] || !groups[g].includes(target)) return false;
         if (onSetSelect) onSetSelect(g, target, clock.now() - startedAt);
         selected[g] = target;
@@ -183,7 +191,6 @@ function launchInstance({
         const bytes = m ? parseInt(m[1], 10) : 0;
         const spec = probePlan(opts.node, bytes, atMs) || { delayMs: 10 };
         if (spec.neverReply) {
-          // 模拟底层连接完全挂死，由 JS guard 超时接管
           return;
         }
         clock.setTimeout(() => {
@@ -229,7 +236,6 @@ function launchInstance({
       throw new Error("clearTimeout unsupported");
     };
   }
-  // clearTimeoutMode === "missing" 时不注入 clearTimeout
 
   if (store !== undefined) {
     sandbox.$persistentStore = {
@@ -250,25 +256,38 @@ function launchInstance({
     };
   }
 
-  if (network !== undefined) {
+  if (getNetwork) {
+    Object.defineProperty(sandbox, "$network", {
+      get: () => getNetwork(),
+      enumerable: true,
+    });
+  } else if (network !== undefined) {
     sandbox.$network = network;
   }
 
   vm.runInNewContext(scriptCode, sandbox, { filename: "loon_auto_select.js" });
   return {
+    name,
     promise: donePromise,
     isDone: () => settled,
     doneCount: () => doneCount,
   };
 }
 
+// 统一等待并先同步断言每个实例都恰好完成了一次 $done()，彻底杜绝未完成 Promise 静默退出码 0 的假绿
+async function awaitAllDone(clock, handles) {
+  await clock.runAll();
+  for (const h of handles) {
+    assert.strictEqual(h.isDone(), true, `${h.name}: $done() was never called`);
+    assert.strictEqual(h.doneCount(), 1, `${h.name}: expected $done() called once, got ${h.doneCount()}`);
+  }
+  return Promise.all(handles.map((h) => h.promise));
+}
+
 async function runSingle(opts) {
   const clock = opts.clock || createVirtualClock();
   const handle = launchInstance({ ...opts, clock });
-  await clock.runAll();
-  assert.strictEqual(handle.isDone(), true, `${opts.name}: $done() was never called`);
-  const res = await handle.promise;
-  assert.strictEqual(handle.doneCount(), 1, `${opts.name}: expected $done() called once, got ${handle.doneCount()}`);
+  const [res] = await awaitAllDone(clock, [handle]);
   return res;
 }
 
@@ -379,7 +398,7 @@ async function runSingle(opts) {
     record(r.name);
   }
 
-  // 7. 严格验证首个 HTTP 探测时刻 >= delay（消除原测试假绿）
+  // 7. 严格验证首个 HTTP 探测时刻 >= delay
   {
     const store = {};
     const selected = { Proxy: "node-1" };
@@ -397,7 +416,7 @@ async function runSingle(opts) {
     record(r.name);
   }
 
-  // 8. 切网连发尾沿防抖：3 次连发仅最后 1 次实际测速
+  // 8. 切网连发尾沿防抖：3 次连发仅最后 1 次实际测速，且所有实例 $done() 严格恰好一次
   {
     const clock = createVirtualClock();
     const store = {};
@@ -415,15 +434,11 @@ async function runSingle(opts) {
     const h2 = launchInstance({ ...opts, name: "8b" });
     await clock.advanceBy(1000);
     const h3 = launchInstance({ ...opts, name: "8c" });
-    await clock.runAll();
-    const [r1, r2, r3] = await Promise.all([h1.promise, h2.promise, h3.promise]);
+    const [r1, r2, r3] = await awaitAllDone(clock, [h1, h2, h3]);
     assert.strictEqual(r1.calls.length, 0);
     assert.strictEqual(r2.calls.length, 0);
     assert.strictEqual(r3.calls.length, 2);
     assert.strictEqual(selected.Proxy, "node-2");
-    assert.strictEqual(h1.doneCount(), 1);
-    assert.strictEqual(h2.doneCount(), 1);
-    assert.strictEqual(h3.doneCount(), 1);
     record("8. 切网连发尾沿防抖");
   }
 
@@ -442,13 +457,16 @@ async function runSingle(opts) {
     record(r.name);
   }
 
-  // 10. H2 + L4 反例：优先使用 $config.getConfig().ssid，明文不落盘；未知网络/仅蜂窝制式返回 null 不误冷却
+  // 10. H2 + H-R2 反例：仅 SSID/BSSID 构成强网络身份；仅接口名/仅网关/仅蜂窝制式不误冷却；
+  // 未知网络测速后清除旧冷却（A -> 未知网 -> 回 A 必须重测）；策略变化使冷却失效
   {
     const clock = createVirtualClock();
     const store = {};
     const selected = { Proxy: "node-1" };
+
+    // 10a. Wi-Fi SSID 健康测速选出 node-2 并写摘要冷却（明文不落盘）
     const rA = await runSingle({
-      name: "10a. Wi-Fi SSID 测速写入摘要冷却",
+      name: "10a. Wi-Fi SSID 写摘要冷却",
       clock,
       argument: "groups=Proxy&cooldown=15000&minGain=50",
       groups: { Proxy: ["node-1", "node-2"] },
@@ -458,155 +476,194 @@ async function runSingle(opts) {
       configJson: { ssid: "SecretHomeWiFi-5G" },
     });
     assert.strictEqual(rA.calls.length, 2);
-    // 确认落盘中不含明文 SSID
+    assert.strictEqual(selected.Proxy, "node-2");
     for (const v of Object.values(store)) {
       assert.ok(!v.includes("SecretHomeWiFi-5G"), "SSID must not be stored in plaintext");
     }
 
-    // 5 秒后同 SSID 应跳过
-    await clock.advanceBy(5000);
+    // 10b. 2 秒后同 SSID 且策略仍为 node-2 应命中冷却跳过
+    await clock.advanceBy(2000);
     const rB = await runSingle({
-      name: "10b. 同 SSID 冷却期内跳过",
+      name: "10b. 同 SSID 冷却跳过",
       clock,
       argument: "groups=Proxy&cooldown=15000&minGain=50",
       groups: { Proxy: ["node-1", "node-2"] },
       selected,
-      probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 90 } }[node]),
+      probePlan: () => ({ delayMs: 10 }),
       store,
       configJson: { ssid: "SecretHomeWiFi-5G" },
     });
     assert.strictEqual(rB.calls.length, 0);
 
-    // 切到未知网络（空 ssid 且无 $network）必须重测，绝不误判同网
-    await clock.advanceBy(1000);
-    const rC = await runSingle({
-      name: "10c. 未知网络切网立即重测且不写同网冷却",
+    // 10c. 切至未知网络（即便测速结果仍保持 node-2，未改选择）也必须清除旧网络 A 的冷却
+    await clock.advanceBy(2000);
+    const rUnknown = await runSingle({
+      name: "10c. 未知网络测速清除旧冷却（即使保持原选择）",
       clock,
       argument: "groups=Proxy&cooldown=15000&minGain=50",
       groups: { Proxy: ["node-1", "node-2"] },
       selected,
-      probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 90 } }[node]),
+      probePlan: (node) => ({ "node-1": { delayMs: 120 }, "node-2": { delayMs: 20 } }[node]),
       store,
       configJson: { ssid: "" },
     });
-    assert.strictEqual(rC.calls.length, 2);
-    assert.strictEqual(selected.Proxy, "node-1");
+    assert.strictEqual(rUnknown.calls.length, 2);
+    assert.strictEqual(selected.Proxy, "node-2");
+    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
 
-    // 连续两次未知网络（或仅有 cellular-data.radio 无接口信息）也不应互相冷却
-    await clock.advanceBy(1000);
-    const rD = await runSingle({
-      name: "10d. 连续未知网络/仅蜂窝制式不触发误冷却",
+    // 10d. 15 秒内返回网络 A，必须重新测速（不能复用旧冷却）
+    await clock.advanceBy(2000);
+    const rReturnA = await runSingle({
+      name: "10d. 短时返回网络 A 必须重测",
       clock,
       argument: "groups=Proxy&cooldown=15000&minGain=50",
       groups: { Proxy: ["node-1", "node-2"] },
       selected,
-      probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+      probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 120 } }[node]),
       store,
-      configJson: {},
-      network: { "cellular-data": { radio: "NR" } },
+      configJson: { ssid: "SecretHomeWiFi-5G" },
     });
-    assert.strictEqual(rD.calls.length, 2);
-    assert.strictEqual(selected.Proxy, "node-2");
-    record("10. Loon 官方 $config.getConfig().ssid 冷却、摘要保护与未知网络不误跳过");
-  }
+    assert.strictEqual(rReturnA.calls.length, 2);
+    assert.strictEqual(selected.Proxy, "node-1");
 
-  // 11. H3 反例：已开始测速的旧任务绝不覆盖新网络选择与冷却（精确复现 Codex 时序）
-  {
-    const clock = createVirtualClock();
-    const store = {};
-    const selected = { Proxy: "node-X" };
-
-    // 任务 A 在旧网络启动：node-X 2000ms，node-Y 6000ms（极慢但在 A 中更优？给 node-X 超时、node-Y 6000ms）
-    const hA = launchInstance({
-      name: "11a. 旧网络在途任务",
-      clock,
-      argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=7000&minGain=50",
-      groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
-      selected,
-      probePlan: (node) => ({
-        "node-X": { err: "timeout", delayMs: 4000 },
-        "node-Y": { delayMs: 3900 },
-        "node-Z": { delayMs: 6000 },
-      }[node]),
-      store,
-      configJson: { ssid: "Net-A" },
-    });
-
-    // 4.2s 时 A 正在测第一个节点，此时切网 B 触发任务 B
-    await clock.advanceBy(4200);
-    const hB = launchInstance({
-      name: "11b. 新网络任务",
-      clock,
-      argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=4500&minGain=50",
-      groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
-      selected,
-      probePlan: (node) => ({
-        "node-X": { delayMs: 200 },
-        "node-Y": { delayMs: 250 },
-        "node-Z": { delayMs: 30 },
-      }[node]),
-      store,
-      configJson: { ssid: "Net-B" },
-    });
-
-    await clock.runAll();
-    const [rA, rB] = await Promise.all([hA.promise, hB.promise]);
-    // A 检测到被 B 取代，应中途停止（未测完后续节点，绝不覆盖 B 的选择 node-Z）
-    assert.strictEqual(selected.Proxy, "node-Z", `expected node-Z, got ${selected.Proxy}`);
-    assert.ok(rA.calls.length < 3, `old task A should abort early, calls=${rA.calls.length}`);
-    assert.strictEqual(rB.calls.length, 3);
-    // 验证冷却记录属于 Net-B，未被 A 覆盖成 Net-A
-    const rVerifyB = await runSingle({
-      name: "11c. 验证 Net-B 冷却未被 A 覆盖",
+    // 10d2. 同网冷却期内若外部把策略改成了别的节点，冷却必须自动失效并重测
+    await clock.advanceBy(1000);
+    selected.Proxy = "node-2";
+    const rPolicyDrifted = await runSingle({
+      name: "10d2. 同网但当前策略偏离冷却记录时自动失效重测",
       clock,
       argument: "groups=Proxy&cooldown=15000&minGain=50",
-      groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
+      groups: { Proxy: ["node-1", "node-2"] },
       selected,
-      probePlan: () => ({ delayMs: 10 }),
+      probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 120 } }[node]),
       store,
-      configJson: { ssid: "Net-B" },
+      configJson: { ssid: "SecretHomeWiFi-5G" },
     });
-    assert.strictEqual(rVerifyB.calls.length, 0);
+    assert.strictEqual(rPolicyDrifted.calls.length, 2);
+    assert.strictEqual(selected.Proxy, "node-1");
 
-    // 11d. 最后一个探针正在飞行中时 B 已完成切换，A 探针返回后在 setSelectPolicy 前必须被拦截
-    const clock2 = createVirtualClock();
-    const store2 = {};
-    const selected2 = { Proxy: "node-X" };
-    const hA2 = launchInstance({
-      name: "11d-old",
-      clock: clock2,
+    // 10e. 仅相同接口名 en0 或仅相同私网网关 192.168.1.1（无 SSID/BSSID）绝不触发同网误冷却
+    for (const [label, netObj] of [
+      ["only-iface", { v4: { primaryInterface: "en0" } }],
+      ["only-router", { v4: { primaryRouter: "192.168.1.1" } }],
+      ["only-radio", { "cellular-data": { radio: "NR" } }],
+    ]) {
+      const s = {};
+      const sel = { Proxy: "node-1" };
+      const c = createVirtualClock();
+      const first = await runSingle({
+        name: `10e-${label}-1`,
+        clock: c,
+        argument: "groups=Proxy&cooldown=15000&minGain=50",
+        groups: { Proxy: ["node-1", "node-2"] },
+        selected: sel,
+        probePlan: (node) => ({ "node-1": { delayMs: 90 }, "node-2": { delayMs: 20 } }[node]),
+        store: s,
+        network: netObj,
+      });
+      await c.advanceBy(1000);
+      const second = await runSingle({
+        name: `10e-${label}-2`,
+        clock: c,
+        argument: "groups=Proxy&cooldown=15000&minGain=50",
+        groups: { Proxy: ["node-1", "node-2"] },
+        selected: sel,
+        probePlan: (node) => ({ "node-1": { delayMs: 20 }, "node-2": { delayMs: 90 } }[node]),
+        store: s,
+        network: netObj,
+      });
+      assert.strictEqual(first.calls.length, 2);
+      assert.strictEqual(second.calls.length, 2, `${label} must not trigger same-net cooldown`);
+    }
+    record("10. 强网络指纹、未知网络清旧冷却与仅接口/网关不误跳");
+  }
+
+  // 11. H3 + M-R6 反例：在途旧任务被新任务取代（含“新任务决定保持原值、旧任务试图切换”的纯 token 检验）
+  {
+    const clockPure = createVirtualClock();
+    const storePure = {};
+    const selectedPure = { Proxy: "node-X" };
+    const pureSwitches = [];
+    const hA = launchInstance({
+      name: "11-pure-old",
+      clock: clockPure,
       argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=9000&minGain=50",
       groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
-      selected: selected2,
+      selected: selectedPure,
       probePlan: (node) => ({
-        "node-X": { delayMs: 200 },
-        "node-Y": { delayMs: 100 },
-        "node-Z": { delayMs: 8000 }, // 最后一个探针极慢返回
+        "node-X": { delayMs: 400 },
+        "node-Y": { delayMs: 50 },
+        "node-Z": { delayMs: 7000 }, // 4.455s 发出，11.455s 返回；若无 token 拦截，A 会把 node-X 切到 node-Y！
       }[node]),
-      store: store2,
+      store: storePure,
       configJson: { ssid: "Net-A" },
+      onSetSelect: (g, t) => pureSwitches.push({ by: "A", g, t }),
     });
-    // 4.4s 时 A 已进入最后一个节点 node-Z 的飞行中，此时 B 切网启动并在 ~8.5s 选出 node-Z
-    await clock2.advanceBy(4400);
-    const hB2 = launchInstance({
-      name: "11d-new",
-      clock: clock2,
+
+    // 4.5s 时 A 已发出最后一个探针 node-Z，此时切网 B 启动，并在 ~8.6s 测出 node-X 最快决定保持 node-X！
+    await clockPure.advanceBy(4500);
+    const hB = launchInstance({
+      name: "11-pure-new",
+      clock: clockPure,
       argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=4500&minGain=50",
       groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
-      selected: selected2,
+      selected: selectedPure,
       probePlan: (node) => ({
-        "node-X": { delayMs: 200 },
-        "node-Y": { delayMs: 250 },
-        "node-Z": { delayMs: 30 },
+        "node-X": { delayMs: 20 },
+        "node-Y": { delayMs: 200 },
+        "node-Z": { delayMs: 300 },
       }[node]),
-      store: store2,
+      store: storePure,
       configJson: { ssid: "Net-B" },
+      onSetSelect: (g, t) => pureSwitches.push({ by: "B", g, t }),
     });
-    await clock2.runAll();
-    const [rA2] = await Promise.all([hA2.promise, hB2.promise]);
-    assert.strictEqual(rA2.calls.length, 3);
-    assert.strictEqual(selected2.Proxy, "node-Z", `old task A2 overwrote B2 choice with ${selected2.Proxy}`);
-    record("11. 在途旧任务（探测前与切换前）检测到新触发后立刻中止，绝不覆盖新网络选择与冷却");
+
+    const [rA, rB] = await awaitAllDone(clockPure, [hA, hB]);
+    assert.strictEqual(rA.calls.length, 3);
+    assert.strictEqual(rB.calls.length, 3);
+    // selectedPure 始终保持 node-X，故只有 token 检查能拦住 A 切换到 node-Y！
+    assert.strictEqual(selectedPure.Proxy, "node-X", "stale task A must not switch after B kept node-X");
+    assert.strictEqual(pureSwitches.length, 0);
+
+    // 11b. 即使新实例 pending 写入失败，只要实时网络指纹已切换为 Net-B，旧实例在切换前复核指纹也能自止
+    const clockNet = createVirtualClock();
+    const storeNet = {};
+    const selectedNet = { Proxy: "node-X" };
+    let currentSsid = "Net-A";
+    const hOldNet = launchInstance({
+      name: "11b-old-net-recheck",
+      clock: clockNet,
+      argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=9000&minGain=50",
+      groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
+      selected: selectedNet,
+      probePlan: (node) => ({
+        "node-X": { delayMs: 400 },
+        "node-Y": { delayMs: 50 },
+        "node-Z": { delayMs: 7000 },
+      }[node]),
+      store: storeNet,
+      getConfigJson: () => ({ ssid: currentSsid }),
+    });
+    await clockNet.advanceBy(4500);
+    currentSsid = "Net-B";
+    const hNewWriteFail = launchInstance({
+      name: "11b-new-write-fail",
+      clock: clockNet,
+      argument: "groups=Proxy&delay=4000&cooldown=15000&timeout=4500&minGain=50",
+      groups: { Proxy: ["node-X", "node-Y", "node-Z"] },
+      selected: selectedNet,
+      probePlan: (node) => ({
+        "node-X": { delayMs: 20 },
+        "node-Y": { delayMs: 200 },
+        "node-Z": { delayMs: 300 },
+      }[node]),
+      store: storeNet,
+      storeBehavior: { writeReturnsFalse: true },
+      getConfigJson: () => ({ ssid: currentSsid }),
+    });
+    await awaitAllDone(clockNet, [hOldNet, hNewWriteFail]);
+    assert.strictEqual(selectedNet.Proxy, "node-X", "old task must drop result when live network changed");
+    record("11. 在途旧任务纯 token 拦截与新实例写失败时网络指纹复核防覆盖");
   }
 
   // 12. H4 反例：$persistentStore.write 返回 false 或抛异常时，唯一有效任务不自杀取消
@@ -615,7 +672,14 @@ async function runSingle(opts) {
     ["write=throw", { writeThrows: true }],
   ]) {
     const store = {
-      "loon_auto_select:v2:pending:Proxy": JSON.stringify({ token: "stale-old-token", mode: "debounce", waitUntil: 0, ts: 1 }),
+      "loon_auto_select:v2:pending:Proxy": JSON.stringify({
+        token: "stale-old-token",
+        mode: "debounce",
+        state: "finished",
+        waitUntil: 0,
+        leaseUntil: 0,
+        ts: 1,
+      }),
     };
     const selected = { Proxy: "node-1" };
     const r = await runSingle({
@@ -632,92 +696,119 @@ async function runSingle(opts) {
     record(r.name);
   }
 
-  // 13. H5 反例：全员失败不写长冷却，且 cooldown=0 的 cron 不污染 network-changed 冷却
+  // 13. H5 + M-R4 反例：全员失败、健康 cron、以及 setSelectPolicy=false 均不写冷却
   {
     const clock = createVirtualClock();
     const store = {};
-    const selected = { Proxy: "node-1" };
+    const selected = { Proxy: "n1" };
     const sixNodes = ["n1", "n2", "n3", "n4", "n5", "n6"];
 
-    // cron (cooldown=0) 六节点主+降级全失败
-    const rCron = await runSingle({
-      name: "13a. cron 全失败",
+    // 13a. 健康 cron (cooldown=0) 不写冷却
+    const rCronOk = await runSingle({
+      name: "13a. 健康 cron 不写冷却",
       clock,
-      argument: "groups=Proxy&bytes=262144&fallbackBytes=32768&timeout=4500",
-      groups: { Proxy: sixNodes },
-      selected,
-      probePlan: () => ({ err: "timeout", delayMs: 100 }),
-      store,
-      configJson: { ssid: "Office-WiFi" },
-    });
-    assert.strictEqual(rCron.calls.length, 12);
-    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
-
-    // 1 秒后切网恢复（含 cooldown=15000），必须正常测速
-    await clock.advanceBy(1000);
-    const rNet1 = await runSingle({
-      name: "13b. network-changed 全失败也不写长冷却",
-      clock,
-      argument: "groups=Proxy&delay=4000&cooldown=15000&bytes=262144&fallbackBytes=32768&timeout=4500",
-      groups: { Proxy: sixNodes },
-      selected,
-      probePlan: () => ({ err: "timeout", delayMs: 100 }),
-      store,
-      configJson: { ssid: "Office-WiFi" },
-    });
-    assert.strictEqual(rNet1.calls.length, 12);
-    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
-
-    // 紧接着 1 秒后网络恢复，再触发 network-changed 必须立即允许测速并切换
-    await clock.advanceBy(1000);
-    selected.Proxy = "n1";
-    const rNet2 = await runSingle({
-      name: "13c. 网络恢复后立即允许重测",
-      clock,
-      argument: "groups=Proxy&delay=4000&cooldown=15000&minGain=50",
+      argument: "groups=Proxy&minGain=50",
       groups: { Proxy: sixNodes },
       selected,
       probePlan: (node) => ({ n1: { delayMs: 200 }, n2: { delayMs: 30 } }[node] || { delayMs: 150 }),
       store,
       configJson: { ssid: "Office-WiFi" },
     });
-    assert.strictEqual(rNet2.calls.length, 6);
+    assert.strictEqual(rCronOk.calls.length, 6);
+    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
+
+    // 13b. 原节点失效且 setSelectPolicy 返回 false 时，禁止写健康冷却
+    await clock.advanceBy(1000);
+    selected.Proxy = "n1";
+    const rRejectSwitch = await runSingle({
+      name: "13b. 切换失败禁止写冷却",
+      clock,
+      argument: "groups=Proxy&delay=4000&cooldown=15000&minGain=50",
+      groups: { Proxy: sixNodes },
+      selected,
+      probePlan: (node) => ({ n1: { err: "timeout", delayMs: 50 }, n2: { delayMs: 30 } }[node] || { delayMs: 100 }),
+      store,
+      configJson: { ssid: "Office-WiFi" },
+      setSelectFails: true,
+    });
+    assert.strictEqual(rRejectSwitch.calls.length, 6);
+    assert.strictEqual(selected.Proxy, "n1");
+    assert.strictEqual(store["loon_auto_select:v2:last:Proxy"], undefined);
+
+    // 13c. 1 秒后同网重试必须执行（未被失败切换阻断）
+    await clock.advanceBy(1000);
+    const rRetry = await runSingle({
+      name: "13c. 切换失败后同网立即允许重试",
+      clock,
+      argument: "groups=Proxy&delay=4000&cooldown=15000&minGain=50",
+      groups: { Proxy: sixNodes },
+      selected,
+      probePlan: (node) => ({ n1: { err: "timeout", delayMs: 50 }, n2: { delayMs: 30 } }[node] || { delayMs: 100 }),
+      store,
+      configJson: { ssid: "Office-WiFi" },
+    });
+    assert.strictEqual(rRetry.calls.length, 6);
     assert.strictEqual(selected.Proxy, "n2");
-    assert.ok(store["loon_auto_select:v2:last:Proxy"], "healthy run should write cooldown");
-    record("13. 全员失败不写长冷却且 cron 不污染切网冷却");
+    assert.ok(store["loon_auto_select:v2:last:Proxy"], "successful switch should write cooldown");
+    record("13. 健康 cron、全失败与 setSelectPolicy=false 均不污染冷却");
   }
 
-  // 14. H6 反例：6 节点双轮全 JS guard 超时在 maxTime=80000 下完成；8 节点全挂死在 maxTime=80000 内优雅止损
+  // 14. H6 + Low 反例：6/8 节点预算兜底，且 maxTime=10000&delay=30000 退出后释放租期不阻塞 cron
   {
     const clock6 = createVirtualClock();
-    const sixNodes = ["n1", "n2", "n3", "n4", "n5", "n6"];
     const r6 = await runSingle({
-      name: "14a. 6节点双轮全JS-guard仍在80s预算内收尾",
+      name: "14a. 6节点双轮全JS-guard在80s预算内收尾",
       clock: clock6,
       argument: "groups=Proxy&delay=4000&timeout=4500&maxTime=80000",
-      groups: { Proxy: sixNodes },
+      groups: { Proxy: ["n1", "n2", "n3", "n4", "n5", "n6"] },
       selected: { Proxy: "n1" },
       probePlan: () => ({ neverReply: true }),
     });
     assert.strictEqual(r6.calls.length, 12);
-    assert.ok(r6.elapsedMs <= 80000, `6-node worst case exceeded 80000ms: ${r6.elapsedMs}ms`);
+    assert.ok(r6.elapsedMs <= 80000);
 
     const clock8 = createVirtualClock();
-    const eightNodes = ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"];
     const r8 = await runSingle({
-      name: "14b. 8节点全挂死被统一预算80s兜底并正常$done",
+      name: "14b. 8节点全挂死在80s内优雅止损",
       clock: clock8,
       argument: "groups=Proxy&delay=4000&timeout=4500&maxTime=80000",
-      groups: { Proxy: eightNodes },
+      groups: { Proxy: ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"] },
       selected: { Proxy: "n1" },
       probePlan: () => ({ neverReply: true }),
     });
-    assert.ok(r8.elapsedMs <= 80000, `8-node worst case exceeded 80000ms: ${r8.elapsedMs}ms`);
-    assert.ok(r8.calls.length < 16, `expected budget cutoff before 16 calls, got ${r8.calls.length}`);
-    record("14. 统一执行时间预算确保 6/8 节点最坏场景均在 80s 内优雅结束");
+    assert.ok(r8.elapsedMs <= 80000);
+    assert.ok(r8.calls.length < 16);
+
+    // 14c. maxTime=10000&delay=30000 截断退出后，租期已释放，紧接着 cron 正常测速
+    const clockTight = createVirtualClock();
+    const storeTight = {};
+    const selTight = { Proxy: "n1" };
+    const rTight = await runSingle({
+      name: "14c-tight-budget",
+      clock: clockTight,
+      argument: "groups=Proxy&maxTime=10000&delay=30000&minGain=50",
+      groups: { Proxy: ["n1", "n2"] },
+      selected: selTight,
+      probePlan: () => ({ delayMs: 20 }),
+      store: storeTight,
+    });
+    assert.strictEqual(rTight.calls.length, 0);
+    await clockTight.advanceBy(100);
+    const rCronAfter = await runSingle({
+      name: "14c-cron-after-release",
+      clock: clockTight,
+      argument: "groups=Proxy&minGain=50",
+      groups: { Proxy: ["n1", "n2"] },
+      selected: selTight,
+      probePlan: (n) => ({ n1: { delayMs: 120 }, n2: { delayMs: 20 } }[n]),
+      store: storeTight,
+    });
+    assert.strictEqual(rCronAfter.calls.length, 2);
+    assert.strictEqual(selTight.Proxy, "n2");
+    record("14. 统一时间预算与短预算截断释放租期");
   }
 
-  // 15. M7 反例：cron 不打断等待中的切网任务；按组独立协调不互相干扰
+  // 15. M7 + M-R5 反例：切网任务在 waiting 和 running 阶段，cron 均主动让路不打断
   {
     const clock = createVirtualClock();
     const store = {};
@@ -725,59 +816,85 @@ async function runSingle(opts) {
     const groups = { GroupA: ["a1", "a2"], GroupB: ["b1", "b2"] };
 
     const hNet = launchInstance({
-      name: "15a. GroupA 切网等待中",
+      name: "15a-net-running",
       clock,
       argument: "groups=GroupA&delay=4000&minGain=50",
       groups,
       selected,
-      probePlan: (node) => ({ a1: { delayMs: 200 }, a2: { delayMs: 30 }, b1: { delayMs: 200 }, b2: { delayMs: 30 } }[node]),
+      probePlan: (node) => ({ a1: { delayMs: 500 }, a2: { delayMs: 40 }, b1: { delayMs: 200 }, b2: { delayMs: 30 } }[node]),
       store,
     });
-    await clock.advanceBy(1000);
 
-    // 1 秒后 cron 同时托管 GroupA,GroupB：应跳过 GroupA 让路给切网任务，但正常完成 GroupB
+    // 4.1s 时 GroupA 切网任务已结束等待进入 running 探测期，此时触发 cron
+    await clock.advanceBy(4100);
     const hCron = launchInstance({
-      name: "15b. cron 对 GroupA 让路、正常测 GroupB",
+      name: "15b-cron-yields-to-running-net",
       clock,
       argument: "groups=GroupA,GroupB&minGain=50",
       groups,
       selected,
-      probePlan: (node) => ({ a1: { delayMs: 200 }, a2: { delayMs: 30 }, b1: { delayMs: 200 }, b2: { delayMs: 30 } }[node]),
+      probePlan: (node) => ({ a1: { err: "timeout", delayMs: 10 }, a2: { err: "timeout", delayMs: 10 }, b1: { delayMs: 200 }, b2: { delayMs: 30 } }[node]),
       store,
     });
 
-    await clock.runAll();
-    const [rNet, rCron] = await Promise.all([hNet.promise, hCron.promise]);
+    const [rNet, rCron] = await awaitAllDone(clock, [hNet, hCron]);
     assert.strictEqual(rCron.calls.filter((c) => c.node.startsWith("a")).length, 0);
     assert.strictEqual(rCron.calls.filter((c) => c.node.startsWith("b")).length, 2);
     assert.strictEqual(rNet.calls.filter((c) => c.node.startsWith("a")).length, 2);
     assert.strictEqual(selected.GroupA, "a2");
     assert.strictEqual(selected.GroupB, "b2");
-    record("15. cron 不打断等待中切网任务且按组独立协调");
+    record("15. cron 对 waiting 和 running 阶段切网任务均让路且按组独立协调");
   }
 
-  // 16. M8 反例：测速期间用户手动切换为 DIRECT，测速结束后不覆盖
+  // 16. H-R3 + M8 反例：单组测速期间手动切 DIRECT，以及多组共享缓存时组 A 测速期间用户修改组 B 均不被覆盖
   {
-    const selected = { Proxy: "node-1" };
+    const selectedSingle = { Proxy: "node-1" };
     let switchedManually = false;
-    const r = await runSingle({
-      name: "16. 测速期间用户手动切至 DIRECT 不被覆盖",
+    await runSingle({
+      name: "16a. 单组测速期间手动切 DIRECT",
       argument: "groups=Proxy&minGain=50",
       groups: { Proxy: ["DIRECT", "node-1", "node-2"] },
-      selected,
+      selected: selectedSingle,
       probePlan: (node) => ({ "node-1": { delayMs: 200 }, "node-2": { delayMs: 20 } }[node]),
       onBeforeProbe(opts) {
         if (opts.node === "node-2" && !switchedManually) {
           switchedManually = true;
-          selected.Proxy = "DIRECT";
+          selectedSingle.Proxy = "DIRECT";
         }
       },
     });
-    assert.strictEqual(selected.Proxy, "DIRECT");
-    record(r.name);
+    assert.strictEqual(selectedSingle.Proxy, "DIRECT");
+
+    // 16b. H-R3 多组共享缓存：组 A 测速期间用户将组 B 从 node-1 手动改为 node-manual，组 B 复测绝不覆盖
+    const selectedMulti = { GroupA: "node-1", GroupB: "node-1" };
+    let changedB = false;
+    const rMulti = await runSingle({
+      name: "16b. 多组共享缓存不覆盖测速期间用户手动修改的后序组",
+      argument: "groups=GroupA,GroupB&minGain=50",
+      groups: {
+        GroupA: ["node-1", "node-fast"],
+        GroupB: ["node-1", "node-manual", "node-fast"],
+      },
+      selected: selectedMulti,
+      probePlan: (node) => ({
+        "node-1": { delayMs: 300 },
+        "node-manual": { delayMs: 250 },
+        "node-fast": { delayMs: 20 },
+      }[node]),
+      onBeforeProbe(opts) {
+        if (opts.node === "node-fast" && !changedB) {
+          changedB = true;
+          selectedMulti.GroupB = "node-manual";
+        }
+      },
+    });
+    assert.strictEqual(selectedMulti.GroupA, "node-fast");
+    assert.strictEqual(selectedMulti.GroupB, "node-manual", "GroupB manual selection during GroupA probe was overwritten");
+    assert.strictEqual(rMulti.calls.filter((c) => c.node === "node-manual").length, 0);
+    record("16. 单组及多组共享缓存均严格保护用户手动选择");
   }
 
-  // 17. L3 反例：非法百分号编码与尾随垃圾数字不抛异常且安全结束
+  // 17. L3 反例：非法百分号编码与尾随垃圾数字严格校验不崩溃
   {
     const selected = { Proxy: "node-1" };
     const r = await runSingle({
@@ -787,28 +904,41 @@ async function runSingle(opts) {
       selected,
       probePlan: (node) => ({ "node-1": { delayMs: 120 }, "node-2": { delayMs: 20 } }[node]),
     });
-    // delay=4000abc 被拒绝，应回退默认 0ms（首个请求在 5ms getSubPolicies 后立即发出）
-    assert.ok(r.calls[0].atMs < 100, `invalid delay should be ignored, got first call at ${r.calls[0].atMs}ms`);
+    assert.ok(r.calls[0].atMs < 100);
     assert.strictEqual(selected.Proxy, "node-2");
     record(r.name);
   }
 
-  // 18. L5 + L6 反例：89% 残包淘汰、90% 通过、text/html 劫持页淘汰
+  // 18. L5 + L6 + Low 反例：89%/90%/100% 残包边界、HTML 劫持页淘汰与超时宽限窗口严格淘汰（5000ms > 4500ms）
   {
     const selected = { Proxy: "node-89" };
     const r = await runSingle({
-      name: "18. 89%/90%/100% 残包边界与 HTML 劫持页拒绝",
-      argument: "groups=Proxy&bytes=10000&minGain=10",
-      groups: { Proxy: ["node-89", "node-html", "node-90", "node-100"] },
+      name: "18. 89%/90% 残包边界、HTML 劫持页与超 4500ms 延迟响应严格淘汰",
+      argument: "groups=Proxy&bytes=10000&timeout=4500&minGain=10",
+      groups: { Proxy: ["node-89", "node-html", "node-slow-5s", "node-90", "node-100"] },
       selected,
       probePlan: (node) => ({
         "node-89": { delayMs: 10, size: 8999 },
         "node-html": { delayMs: 10, size: 20000, headers: { "Content-Type": "text/html; charset=utf-8" } },
+        "node-slow-5s": { delayMs: 5000, size: 10000 }, // 超过 timeout=4500 但在 JS guard 6000ms 之前返回，必须淘汰
         "node-90": { delayMs: 30, size: 9000 },
         "node-100": { delayMs: 80, size: 10000 },
       }[node]),
     });
     assert.strictEqual(selected.Proxy, "node-90");
+    // 单独验证仅有超 4500ms 响应时全员淘汰不选中
+    const selSlow = { Proxy: "only-slow" };
+    await runSingle({
+      name: "18b. 5000ms 响应不得通过 4500ms 超时门槛",
+      argument: "groups=Proxy&bytes=10000&fallbackBytes=10000&timeout=4500",
+      groups: { Proxy: ["only-slow", "other-slow"] },
+      selected: selSlow,
+      probePlan: (node) => ({
+        "only-slow": { delayMs: 5200, size: 10000 },
+        "other-slow": { delayMs: 4800, size: 10000 },
+      }[node]),
+    });
+    assert.strictEqual(selSlow.Proxy, "only-slow");
     record(r.name);
   }
 
